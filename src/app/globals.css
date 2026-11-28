@@ -386,3 +386,7 @@ details.table-toggle[open] summary { margin-bottom: 10px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* แรงดันแบต (V) ข้างตัวเลข % */
+.stat-volt { display: inline-flex; align-items: baseline; margin-left: 12px; padding: 2px 8px; border-radius: 8px; background: var(--bg-elev); border: 1px solid var(--border); font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 15px; font-weight: 500; color: var(--text-2); letter-spacing: 0; vertical-align: middle; }
+.stat-volt small { font-size: 12px; margin-left: 2px; color: var(--muted); }

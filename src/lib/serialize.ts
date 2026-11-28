@@ -11,6 +11,7 @@ export function serializeMail(doc: any) {
     type: d.type || (d.image_url ? "image" : "metadata"),
     weight: typeof d.weight === "number" ? d.weight : null,
     battery: typeof d.battery === "number" && d.battery > 0 ? d.battery : null,
+    voltage: typeof d.voltage === "number" && d.voltage > 0 ? d.voltage : null,
     capture_index: d.capture_index ?? null,
     image_url: d.image_url ?? null,
   };
@@ -25,6 +26,7 @@ export function serializeGps(doc: any) {
     satellites: Number(d.satellites) || 0,
     hdop: Number(d.hdop) || 0,
     battery: typeof d.battery === "number" && d.battery > 0 ? d.battery : null,
+    voltage: typeof d.voltage === "number" && d.voltage > 0 ? d.voltage : null,
     timestamp: toIso(d.timestamp),
   };
 }

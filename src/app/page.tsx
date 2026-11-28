@@ -21,16 +21,16 @@ const MailboxMap = dynamic(() => import("@/components/MailboxMap"), {
 });
 
 const DEVICE_ID = "MBX-BKK-0042";
-const FIRMWARE = "Main v2.4 · CAM v3";
+const FIRMWARE = "Main v2.5 · CAM v3";
 const POLL_MS = 60_000;
 
 type View = "overview" | "map" | "mail" | "stats" | "settings";
 
-type MailEvent = { id: string; timestamp: string | null; type: string; weight: number | null; battery: number | null; capture_index: number | null; image_url: string | null };
-type Gps = { id: string; lat: number; lon: number; satellites: number; hdop: number; battery: number | null; timestamp: string | null };
+type MailEvent = { id: string; timestamp: string | null; type: string; weight: number | null; battery: number | null; voltage: number | null; capture_index: number | null; image_url: string | null };
+type Gps = { id: string; lat: number; lon: number; satellites: number; hdop: number; battery: number | null; voltage: number | null; timestamp: string | null };
 type Alert = { id: string; type: string; message: string; timestamp: string | null };
 type EventsData = {
-  status: { online: boolean; last_seen: string | null; battery_level: number | null; battery_updated: string | null; battery_sensor_error: boolean };
+  status: { online: boolean; last_seen: string | null; battery_level: number | null; battery_updated: string | null; battery_voltage: number | null; battery_voltage_estimated: boolean; battery_sensor_error: boolean };
   today: { opens: number; detections: number };
   mail_events: MailEvent[];
   gps_logs: Gps[];
@@ -151,6 +151,7 @@ export default function Home() {
                 title={st.battery_updated ? `วัดเมื่อ ${fmtDateTime(st.battery_updated)}` : ""}
               >
                 <IconBattery width={16} height={16} /> {battery != null ? `${battery.toFixed(0)}%` : "—"}
+                {st.battery_voltage != null && <span className="muted mono hide-sm">· {st.battery_voltage_estimated ? "≈" : ""}{st.battery_voltage.toFixed(1)}V</span>}
                 {!st.online && battery != null && <span className="muted hide-sm">(ล่าสุด)</span>}
               </span>
             )}
@@ -244,6 +245,11 @@ function OverviewView({ data, now, go }: { data: EventsData; now: number; go: (v
           </div>
           <div className="stat-value" style={!st.online ? { color: "var(--muted)" } : undefined}>
             {battery != null ? battery.toFixed(0) : "—"}<span className="stat-unit">%</span>
+            {st.battery_voltage != null && (
+              <span className="stat-volt" title={st.battery_voltage_estimated ? "ประมาณจาก % (firmware ยังไม่ได้ส่งค่าแรงดันจริง)" : "แรงดันที่วัดได้จริง"}>
+                {st.battery_voltage_estimated ? "≈ " : ""}{st.battery_voltage.toFixed(2)}<small>V</small>
+              </span>
+            )}
           </div>
           <div className={`meter ${tone}`} style={!st.online ? { opacity: 0.4 } : undefined}><span style={{ width: `${battery ?? 0}%` }} /></div>
           <div className="stat-foot">
@@ -251,7 +257,7 @@ function OverviewView({ data, now, go }: { data: EventsData; now: number; go: (v
               ? "ไม่มีข้อมูล"
               : !st.online
                 ? `วัดเมื่อ ${fmtAgo(st.battery_updated, now)} · ค่าปัจจุบันไม่ทราบ`
-                : `${tone === "good" ? "ปกติ" : tone === "warn" ? "⚠ แบตต่ำ" : "⛔ แบตใกล้หมด"} · LiFePO4 12V`}
+                : `${tone === "good" ? "ปกติ" : tone === "warn" ? "⚠ แบตต่ำ" : "⛔ แบตใกล้หมด"} · LiFePO4 12V${st.battery_voltage_estimated ? " · V โดยประมาณ" : ""}`}
           </div>
         </div>
         <div className="card stat">
@@ -328,7 +334,7 @@ function OverviewView({ data, now, go }: { data: EventsData; now: number; go: (v
                   <span className="feed-ico good"><IconMail /></span>
                   <div className="feed-body">
                     <div className="feed-title">ตรวจพบซองหยอดตู้</div>
-                    <div className="feed-time">{fmtDateTime(it.t)}{it.e.battery ? ` · แบต ${it.e.battery.toFixed(0)}%` : ""}</div>
+                    <div className="feed-time">{fmtDateTime(it.t)}{it.e.battery ? ` · แบต ${it.e.battery.toFixed(0)}%` : ""}{it.e.voltage ? ` (${it.e.voltage.toFixed(2)} V)` : ""}</div>
                   </div>
                   <span className="badge ir">IR</span>
                 </li>
@@ -402,7 +408,7 @@ function MapView({ gps }: { gps: Gps[] }) {
                     <td className="mono">{g.lat.toFixed(5)}, {g.lon.toFixed(5)}</td>
                     <td className="r num">{g.satellites}</td>
                     <td className="r num">{g.hdop.toFixed(1)}</td>
-                    <td className="r num hide-sm">{g.battery ? `${g.battery.toFixed(0)}%` : "—"}</td>
+                    <td className="r num hide-sm">{g.battery ? `${g.battery.toFixed(0)}%` : "—"}{g.voltage ? <span className="muted"> · {g.voltage.toFixed(2)} V</span> : null}</td>
                   </tr>
                 ))}
               </tbody>
@@ -514,7 +520,7 @@ type Stats = {
   days: number;
   daily: { date: string; opens: number; detections: number; alerts: number }[];
   hourly: number[];
-  battery: { t: string; v: number }[];
+  battery: { t: string; v: number; volt: number | null }[];
   totals: { opens: number; detections: number; alerts: number; gps: number };
 };
 
@@ -532,7 +538,7 @@ function StatsView() {
   const opensBars = s?.daily.map((d) => ({ key: d.date, label: days <= 7 ? fmtWeekday(d.date) : fmtDayKey(d.date).split(" ")[0], value: d.opens, tip: `${fmtDayKey(d.date)} · เปิดตู้` })) ?? [];
   const irBars = s?.daily.map((d) => ({ key: d.date, label: days <= 7 ? fmtWeekday(d.date) : fmtDayKey(d.date).split(" ")[0], value: d.detections, tip: `${fmtDayKey(d.date)} · ตรวจพบซอง` })) ?? [];
   const hourBars = s?.hourly.map((v, h) => ({ key: String(h), label: String(h), value: v, tip: `${String(h).padStart(2, "0")}:00–${String(h).padStart(2, "0")}:59 น.` })) ?? [];
-  const batPts = s?.battery.map((p) => ({ t: new Date(p.t).getTime(), v: p.v, tip: fmtDateTime(p.t) })) ?? [];
+  const batPts = s?.battery.map((p) => ({ t: new Date(p.t).getTime(), v: p.v, tip: `${fmtDateTime(p.t)}${p.volt ? ` · ${p.volt.toFixed(2)} V` : ""}` })) ?? [];
   const xLabels = s ? s.daily.filter((_, i) => i % every === 0).map((d) => ({ t: new Date(d.date + "T00:00:00+07:00").getTime(), label: fmtDayKey(d.date) })) : [];
   if (s && xLabels.length) xLabels.push({ t: new Date(s.daily.at(-1)!.date + "T23:59:59+07:00").getTime(), label: "" });
 
@@ -640,7 +646,8 @@ function SettingsView({ logout }: { logout: () => void }) {
             <div><dt>Firmware</dt><dd>{FIRMWARE}</dd></div>
             <div><dt>ส่ง GPS</dt><dd>08:00, 13:00, 18:00</dd></div>
             <div><dt>ส่งสถานะแบต</dt><dd>ทุก 5 นาที</dd></div>
-            <div><dt>เกณฑ์แบตต่ำ</dt><dd>20%</dd></div>
+            <div><dt>เกณฑ์แบตต่ำ</dt><dd>20% (≈ 12.4 V)</dd></div>
+            <div><dt>แบตเตอรี่</dt><dd>LiFePO4 12V · เต็ม 14.4 V</dd></div>
             <div><dt>ถือว่าออฟไลน์เมื่อ</dt><dd>เงียบเกิน 15 นาที</dd></div>
           </dl>
           <div style={{ marginTop: 20 }}>

@@ -28,7 +28,7 @@ export async function GET(request: NextRequest) {
     const from = new Date(startOfBkkDay().getTime() - (days - 1) * DAY_MS);
 
     const [mailSnap, batSnap, gpsSnap, alertSnap] = await Promise.all([
-      db.collection("mail_events").where("timestamp", ">=", from).select("timestamp", "type", "image_url", "battery").limit(2000).get(),
+      db.collection("mail_events").where("timestamp", ">=", from).select("timestamp", "type", "image_url", "battery", "voltage").limit(2000).get(),
       db.collection("battery_logs").where("timestamp", ">=", from).orderBy("timestamp", "asc").limit(2000).get(),
       db.collection("gps_logs").where("timestamp", ">=", from).select("timestamp").limit(500).get(),
       db.collection("alerts").where("timestamp", ">=", from).select("timestamp", "type").limit(1000).get(),
@@ -42,7 +42,7 @@ export async function GET(request: NextRequest) {
     }
 
     const hourly = new Array(24).fill(0); // ช่วงเวลาที่ตู้ถูกเปิดบ่อย
-    const batteryPoints: { t: string; v: number }[] = [];
+    const batteryPoints: { t: string; v: number; volt: number | null }[] = [];
 
     mailSnap.docs.forEach((doc) => {
       const d = doc.data();
@@ -52,7 +52,7 @@ export async function GET(request: NextRequest) {
       const isImage = d.type === "image" || !!d.image_url;
       if (row) isImage ? row.opens++ : row.detections++;
       if (isImage) hourly[new Date(ts.getTime() + 7 * 3600 * 1000).getUTCHours()]++;
-      if (typeof d.battery === "number" && d.battery > 0) batteryPoints.push({ t: ts.toISOString(), v: d.battery });
+      if (typeof d.battery === "number" && d.battery > 0) batteryPoints.push({ t: ts.toISOString(), v: d.battery, volt: typeof d.voltage === "number" ? d.voltage : null });
     });
 
     alertSnap.docs.forEach((doc) => {
@@ -64,7 +64,7 @@ export async function GET(request: NextRequest) {
     batSnap.docs.forEach((doc) => {
       const d = doc.data();
       const t = toIso(d.timestamp);
-      if (t && typeof d.battery === "number") batteryPoints.push({ t, v: d.battery });
+      if (t && typeof d.battery === "number") batteryPoints.push({ t, v: d.battery, volt: typeof d.voltage === "number" ? d.voltage : null });
     });
     batteryPoints.sort((a, b) => a.t.localeCompare(b.t));
 

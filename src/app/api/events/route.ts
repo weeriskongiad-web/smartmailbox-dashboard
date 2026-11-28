@@ -5,6 +5,7 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/firestore";
 import { startOfBkkDay, toIso } from "@/lib/time";
+import { percentToVoltageLFP } from "@/lib/battery";
 import { ONLINE_WINDOW_MS, serializeAlert, serializeGps, serializeMail } from "@/lib/serialize";
 
 export const runtime = "nodejs";
@@ -55,14 +56,17 @@ export async function GET() {
     // แบต: ใช้ค่าล่าสุดที่ "อ่านได้จริง" พร้อมเวลาที่วัด (ไม่เอา 0 ซึ่งคือเซ็นเซอร์อ่านไม่ได้)
     const batteryCandidates = [
       typeof s.battery_level === "number" && s.battery_level > 0
-        ? { v: s.battery_level, t: toIso(s.last_battery_update) || toIso(s.last_gps_time) }
+        ? { v: s.battery_level, volt: typeof s.battery_voltage === "number" ? s.battery_voltage : null, t: toIso(s.last_battery_update) || toIso(s.last_gps_time) }
         : null,
-      ...mailEvents.filter((e) => e.battery).map((e) => ({ v: e.battery as number, t: e.timestamp })),
-      ...gpsLogs.filter((g) => g.battery).map((g) => ({ v: g.battery as number, t: g.timestamp })),
-    ].filter((c): c is { v: number; t: string | null } => !!c);
+      ...mailEvents.filter((e) => e.battery).map((e) => ({ v: e.battery as number, volt: e.voltage, t: e.timestamp })),
+      ...gpsLogs.filter((g) => g.battery).map((g) => ({ v: g.battery as number, volt: g.voltage, t: g.timestamp })),
+    ].filter((c): c is { v: number; volt: number | null; t: string | null } => !!c);
     batteryCandidates.sort((a, b) => (b.t || "").localeCompare(a.t || ""));
     const battery = batteryCandidates[0]?.v ?? null;
     const batteryAt = batteryCandidates[0]?.t ?? null;
+    // แรงดัน: ใช้ค่าวัดจริงถ้ามี (firmware v2.5+) ไม่งั้นประมาณจาก %
+    const measuredVolt = batteryCandidates[0]?.volt ?? null;
+    const voltage = measuredVolt ?? (battery != null ? Math.round(percentToVoltageLFP(battery) * 100) / 100 : null);
 
     return NextResponse.json({
       status: {
@@ -70,6 +74,8 @@ export async function GET() {
         last_seen: lastSeen,
         battery_level: battery,
         battery_updated: batteryAt,
+        battery_voltage: voltage,
+        battery_voltage_estimated: measuredVolt == null && voltage != null,
         battery_sensor_error: !!s.battery_sensor_error,
         last_gps_lat: s.last_gps_lat ?? null,
         last_gps_lon: s.last_gps_lon ?? null,

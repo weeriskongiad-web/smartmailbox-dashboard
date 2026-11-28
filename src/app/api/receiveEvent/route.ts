@@ -113,6 +113,13 @@ function parseBattery(v: any): number | null {
   return Math.round(n * 10) / 10;
 }
 
+/** แรงดันแบต (V): ระบบ LiFePO4 12V — รับเฉพาะ 5–20 V (นอกช่วง = เซ็นเซอร์ผิดปกติ) */
+function parseVoltage(v: any): number | null {
+  const n = typeof v === "number" ? v : parseFloat(v);
+  if (!Number.isFinite(n) || n < 5 || n > 20) return null;
+  return Math.round(n * 100) / 100;
+}
+
 /** อัปเดตเอกสาร mailbox_status/current พร้อม last_seen ทุกครั้ง */
 async function touchStatus(fields: Record<string, any>) {
   if (!db) return;
@@ -122,7 +129,7 @@ async function touchStatus(fields: Record<string, any>) {
     .set({ ...fields, last_seen: new Date() }, { merge: true });
 }
 
-async function logBattery(battery: number, source: string) {
+async function logBattery(battery: number, voltage: number | null, source: string) {
   if (!db) return;
   const statusRef = db.collection("mailbox_status").doc("current");
   const snap = await statusRef.get();
@@ -130,7 +137,7 @@ async function logBattery(battery: number, source: string) {
   if (last && Date.now() - last.getTime() < BATTERY_LOG_INTERVAL_MS) return;
 
   const now = new Date();
-  await db.collection("battery_logs").add({ battery, source, timestamp: now });
+  await db.collection("battery_logs").add({ battery, voltage, source, timestamp: now });
   await statusRef.set({ last_battery_log: now }, { merge: true });
 }
 
@@ -140,18 +147,20 @@ async function logBattery(battery: number, source: string) {
 
 async function handleBatteryUpdate(data: any) {
   const battery = parseBattery(data.battery);
+  const voltage = parseVoltage(data.voltage);
   await touchStatus(
     battery !== null
-      ? { battery_level: battery, last_battery_update: new Date() }
-      : { battery_sensor_error: true }
+      ? { battery_level: battery, battery_voltage: voltage, last_battery_update: new Date(), battery_sensor_error: false }
+      : { battery_sensor_error: true, ...(data.voltage !== undefined ? { battery_voltage_raw: Number(data.voltage) || 0 } : {}) }
   );
-  if (battery !== null) await logBattery(battery, "BATTERY_UPDATE");
+  if (battery !== null) await logBattery(battery, voltage, "BATTERY_UPDATE");
 }
 
 async function handleGPSUpdate(data: any) {
   const lat = Number(data.lat);
   const lon = Number(data.lon);
   const battery = parseBattery(data.battery);
+  const voltage = parseVoltage(data.voltage);
   const validFix =
     Number.isFinite(lat) && Number.isFinite(lon) && !(lat === 0 && lon === 0) &&
     Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
@@ -168,6 +177,7 @@ async function handleGPSUpdate(data: any) {
       satellites: Number(data.satellites) || 0,
       hdop: Number(data.hdop) || 0,
       battery,
+      voltage,
       timestamp: new Date(),
     });
   }
@@ -176,21 +186,23 @@ async function handleGPSUpdate(data: any) {
     last_gps_lat: lat,
     last_gps_lon: lon,
     last_gps_time: new Date(),
-    ...(battery !== null ? { battery_level: battery } : {}),
+    ...(battery !== null ? { battery_level: battery, battery_voltage: voltage, last_battery_update: new Date() } : {}),
   });
 }
 
 async function handleMailMetadata(data: any) {
   const battery = parseBattery(data.battery);
+  const voltage = parseVoltage(data.voltage);
   if (db) {
     await db.collection("mail_events").add({
       type: "metadata",
       weight: Number(data.weight) || 0,
       battery,
+      voltage,
       timestamp: new Date(),
     });
   }
-  await touchStatus(battery !== null ? { battery_level: battery } : {});
+  await touchStatus(battery !== null ? { battery_level: battery, battery_voltage: voltage, last_battery_update: new Date() } : {});
 }
 
 async function handleImageUpload(buffer: Buffer, captureIndex: number, weight: string | null) {
