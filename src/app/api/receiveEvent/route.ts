@@ -1,13 +1,18 @@
 // ═══════════════════════════════════════════════════════════════════════
-//  Smart Mailbox API Route — รับข้อมูลจาก ESP32 + บันทึกลง Firestore
+//  POST /api/receiveEvent — รับข้อมูลจาก ESP32 + บันทึกลง Firestore
+//  GET  /api/receiveEvent — health check
+//
+//  ESP32 ต้องส่ง header:  Authorization: Bearer <DEVICE_TOKEN>
 // ═══════════════════════════════════════════════════════════════════════
 
 import { NextRequest, NextResponse } from "next/server";
 import { v2 as cloudinary } from "cloudinary";
 import axios from "axios";
 import { db } from "@/lib/firestore";
+import { safeEqual } from "@/lib/session";
 
-// ─── Cloudinary ──────────────────────────────────────────────────────
+export const runtime = "nodejs";
+
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
   api_key: process.env.CLOUDINARY_API_KEY,
@@ -19,305 +24,249 @@ const LINE_USER_ID = process.env.LINE_USER_ID || "";
 const TG_TOKEN = process.env.TELEGRAM_TOKEN || "";
 const TG_CHAT_ID = process.env.TELEGRAM_CHAT_ID || "";
 
-const ESP32_AUTH_TOKEN = "Bearer mailbox_secret_token_v1";
+// ─── Token ของ ESP32 — ตั้งใน Vercel env: DEVICE_TOKEN ────────────────
+// ถ้ายังไม่ได้ตั้ง จะใช้ค่าเดิมเพื่อให้ firmware ตัวเก่ายังส่งข้อมูลได้
+const LEGACY_TOKEN = "mailbox_secret_token_v1";
+const DEVICE_TOKEN = process.env.DEVICE_TOKEN || LEGACY_TOKEN;
 
-// ═══════════════════════════════════════════════════════════════════════
-//  POST handler
+const MAX_IMAGE_BYTES = 300 * 1024;
+const BATTERY_LOG_INTERVAL_MS = 30 * 60 * 1000; // เก็บประวัติแบตทุก 30 นาที
+
+const ALERT_TEXT: Record<string, string> = {
+  DOOR_OPENED: "⚠️ ตู้ถูกเปิด! ตรวจสอบทันที",
+  GPS_NO_FIX: "🛰️ GPS ไม่สามารถจับสัญญาณได้",
+  LOW_BATTERY: "🔋 แบตเตอรี่ต่ำ",
+};
+
 // ═══════════════════════════════════════════════════════════════════════
 export async function POST(request: NextRequest) {
   const auth = request.headers.get("authorization") || "";
-  if (auth !== ESP32_AUTH_TOKEN) {
-    console.warn("[AUTH] Unauthorized:", auth);
+  if (!safeEqual(auth, `Bearer ${DEVICE_TOKEN}`)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   const contentType = request.headers.get("content-type") || "";
   const url = new URL(request.url);
-  const type = url.searchParams.get("type") || "";
 
   try {
-    // ─── กรณี 1: อัปโหลดภาพ JPEG ─────────────────────────────────────────
+    // ─── ภาพ JPEG ───────────────────────────────────────────────────────
     if (contentType.includes("image/jpeg")) {
-      const captureIndex = parseInt(url.searchParams.get("capture") || "1");
-      const weight = url.searchParams.get("weight") || "?";
+      const captureIndex = parseInt(url.searchParams.get("capture") || "1") || 1;
+      const weight = url.searchParams.get("weight");
       const buffer = Buffer.from(await request.arrayBuffer());
+      if (buffer.length === 0 || buffer.length > MAX_IMAGE_BYTES) {
+        return NextResponse.json({ error: "Invalid image size" }, { status: 413 });
+      }
       const result = await handleImageUpload(buffer, captureIndex, weight);
       return NextResponse.json({ success: true, ...result });
     }
 
-    // ─── กรณี 2: ส่งข้อมูล JSON ───────────────────────────────────────────
-    const data = await request.json();
-    const eventType = type || data.type;
+    // ─── JSON ───────────────────────────────────────────────────────────
+    const data = await request.json().catch(() => ({}));
+    const eventType = String(url.searchParams.get("type") || data.type || "");
 
-    if (eventType === "GPS_UPDATE") {
-      await handleGPSUpdate(data);
-    } else if (eventType === "DOOR_OPENED") {
-      await handleAlert("DOOR_OPENED", data.message || "");
-    } else if (eventType === "GPS_NO_FIX") {
-      await handleAlert("GPS_NO_FIX", data.message || "");
-    } else if (eventType === "LOW_BATTERY") {
-      await handleAlert("LOW_BATTERY", data.message || "");
-    } else if (eventType === "MAIL_EVENT") {
-      await handleMailMetadata(data);
-    } else {
-      console.log("[API] Unknown type:", eventType);
+    switch (eventType) {
+      case "GPS_UPDATE":
+        await handleGPSUpdate(data);
+        break;
+      case "BATTERY_UPDATE":
+        await handleBatteryUpdate(data);
+        break;
+      case "MAIL_EVENT":
+        await handleMailMetadata(data);
+        break;
+      case "DOOR_OPENED":
+      case "GPS_NO_FIX":
+      case "LOW_BATTERY":
+        await handleAlert(eventType, String(data.message || ""));
+        break;
+      default:
+        await touchStatus({});
+        return NextResponse.json({ success: true, ignored: eventType || "empty" });
     }
 
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error("[API Error]", error);
-    return NextResponse.json(
-      { error: "Internal Server Error", message: String(error) },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: "Internal Server Error" }, { status: 500 });
   }
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  GET handler — health check
-// ═══════════════════════════════════════════════════════════════════════
 export async function GET() {
   return NextResponse.json({
     status: "OK",
     timestamp: new Date().toISOString(),
-    version: "3.0-vercel-firestore",
+    version: "5.0-vercel-firestore",
     firestore_connected: db !== null,
   });
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-//  HANDLE GPS UPDATE — บันทึกลง Firestore
+//  Helpers
 // ═══════════════════════════════════════════════════════════════════════
+
+/** แปลงค่าแบต: คืน null ถ้าไม่ใช่ตัวเลข 0 < x <= 100
+ *  (firmware ส่ง 0 เมื่ออ่านแรงดันไม่ได้ จึงไม่นับ 0 เป็นค่าจริง) */
+function parseBattery(v: any): number | null {
+  const n = typeof v === "number" ? v : parseFloat(v);
+  if (!Number.isFinite(n) || n <= 0 || n > 100) return null;
+  return Math.round(n * 10) / 10;
+}
+
+/** อัปเดตเอกสาร mailbox_status/current พร้อม last_seen ทุกครั้ง */
+async function touchStatus(fields: Record<string, any>) {
+  if (!db) return;
+  await db
+    .collection("mailbox_status")
+    .doc("current")
+    .set({ ...fields, last_seen: new Date() }, { merge: true });
+}
+
+async function logBattery(battery: number, source: string) {
+  if (!db) return;
+  const statusRef = db.collection("mailbox_status").doc("current");
+  const snap = await statusRef.get();
+  const last = snap.get("last_battery_log")?.toDate?.() as Date | undefined;
+  if (last && Date.now() - last.getTime() < BATTERY_LOG_INTERVAL_MS) return;
+
+  const now = new Date();
+  await db.collection("battery_logs").add({ battery, source, timestamp: now });
+  await statusRef.set({ last_battery_log: now }, { merge: true });
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  Handlers
+// ═══════════════════════════════════════════════════════════════════════
+
+async function handleBatteryUpdate(data: any) {
+  const battery = parseBattery(data.battery);
+  await touchStatus(
+    battery !== null
+      ? { battery_level: battery, last_battery_update: new Date() }
+      : { battery_sensor_error: true }
+  );
+  if (battery !== null) await logBattery(battery, "BATTERY_UPDATE");
+}
+
 async function handleGPSUpdate(data: any) {
-  console.log(`[GPS] Lat: ${data.lat}, Lon: ${data.lon}, Sats: ${data.satellites}, Battery: ${data.battery}%`);
+  const lat = Number(data.lat);
+  const lon = Number(data.lon);
+  const battery = parseBattery(data.battery);
+  const validFix =
+    Number.isFinite(lat) && Number.isFinite(lon) && !(lat === 0 && lon === 0) &&
+    Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+
+  if (!validFix) {
+    await handleAlert("GPS_NO_FIX", "invalid coordinates");
+    return;
+  }
 
   if (db) {
-    try {
-      // บันทึก log
-      await db.collection("gps_logs").add({
-        lat: data.lat,
-        lon: data.lon,
-        satellites: data.satellites || 0,
-        hdop: data.hdop || 0,
-        battery: data.battery,
-        timestamp: new Date(),
-      });
-
-      // อัปเดตสถานะตู้ปัจจุบัน
-      await db.collection("mailbox_status").doc("current").set({
-        last_gps_lat: data.lat,
-        last_gps_lon: data.lon,
-        last_gps_time: new Date(),
-        battery_level: data.battery,
-        online: true,
-      }, { merge: true });
-
-      console.log("[GPS] Saved to Firestore");
-    } catch (err) {
-      console.error("[GPS] Firestore error:", err);
-    }
+    await db.collection("gps_logs").add({
+      lat,
+      lon,
+      satellites: Number(data.satellites) || 0,
+      hdop: Number(data.hdop) || 0,
+      battery,
+      timestamp: new Date(),
+    });
   }
+
+  await touchStatus({
+    last_gps_lat: lat,
+    last_gps_lon: lon,
+    last_gps_time: new Date(),
+    ...(battery !== null ? { battery_level: battery } : {}),
+  });
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  HANDLE MAIL EVENT METADATA — บันทึกลง Firestore
-// ═══════════════════════════════════════════════════════════════════════
 async function handleMailMetadata(data: any) {
-  console.log(`[MAIL] weight=${data.weight}g, battery=${data.battery}%`);
-
+  const battery = parseBattery(data.battery);
   if (db) {
-    try {
-      await db.collection("mail_events").add({
-        weight: data.weight,
-        battery: data.battery,
-        timestamp: new Date(),
-        type: "metadata",
-      });
-      console.log("[MAIL] Saved to Firestore");
-    } catch (err) {
-      console.error("[MAIL] Firestore error:", err);
-    }
+    await db.collection("mail_events").add({
+      type: "metadata",
+      weight: Number(data.weight) || 0,
+      battery,
+      timestamp: new Date(),
+    });
   }
+  await touchStatus(battery !== null ? { battery_level: battery } : {});
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  HANDLE IMAGE UPLOAD — Cloudinary + Firestore + LINE/Telegram
-// ═══════════════════════════════════════════════════════════════════════
-async function handleImageUpload(buffer: Buffer, captureIndex: number, weight: string) {
+async function handleImageUpload(buffer: Buffer, captureIndex: number, weight: string | null) {
   const timestamp = Date.now();
 
-  // ─── อัปโหลดไป Cloudinary ─────────────────────────────────────────
   const result = await new Promise<any>((resolve, reject) => {
-    const uploadStream = cloudinary.uploader.upload_stream(
+    const stream = cloudinary.uploader.upload_stream(
       {
         folder: "smartmailbox/mail_events",
         public_id: `${timestamp}_capture${captureIndex}`,
         resource_type: "image",
         format: "jpg",
         overwrite: false,
-        quality: "auto:good",
-        fetch_format: "auto",
       },
-      (error, result) => {
-        if (error) reject(error);
-        else resolve(result);
-      }
+      (error, res) => (error ? reject(error) : resolve(res))
     );
-    uploadStream.end(buffer);
+    stream.end(buffer);
   });
 
-  console.log(`[IMAGE] Capture #${captureIndex}: ${result.secure_url} (${result.bytes} bytes)`);
-
-  // ─── บันทึก metadata ลง Firestore ─────────────────────────────────────
   if (db) {
-    try {
-      await db.collection("mail_events").add({
-        timestamp: new Date(),
-        type: "image",
-        capture_index: captureIndex,
-        image_url: result.secure_url,
-        cloudinary_public_id: result.public_id,
-        image_width: result.width,
-        image_height: result.height,
-        image_bytes: result.bytes,
-        weight: weight,
-      });
-      console.log("[IMAGE] Saved to Firestore");
-    } catch (err) {
-      console.error("[IMAGE] Firestore error:", err);
-    }
+    await db.collection("mail_events").add({
+      type: "image",
+      timestamp: new Date(),
+      capture_index: captureIndex,
+      image_url: result.secure_url,
+      cloudinary_public_id: result.public_id,
+      image_width: result.width,
+      image_height: result.height,
+      image_bytes: result.bytes,
+      weight: weight && !isNaN(Number(weight)) ? Number(weight) : null,
+    });
   }
+  await touchStatus({ last_image_time: new Date() });
 
-  // ─── ส่งภาพไป LINE + Telegram (เฉพาะ capture #2) ───
-  if (captureIndex === 1) {
-    const text = `📬 มีซองหยอดตู้!\nเวลา: ${new Date().toLocaleString("th-TH")}\nน้ำหนัก: ${weight}g`;
+  // ─── แจ้งเตือนทุกภาพ (เดิมส่งเฉพาะ capture #2 ซึ่ง firmware ไม่เคยส่ง) ───
+  const time = new Date().toLocaleString("th-TH", { timeZone: "Asia/Bangkok" });
+  const text = `📬 มีการเปิดตู้จดหมาย\nเวลา: ${time}`;
+  await Promise.allSettled([
+    sendLINE([
+      { type: "text", text },
+      { type: "image", originalContentUrl: result.secure_url, previewImageUrl: result.secure_url },
+    ]),
+    TG_TOKEN && TG_CHAT_ID
+      ? axios.post(`https://api.telegram.org/bot${TG_TOKEN}/sendPhoto`, {
+          chat_id: TG_CHAT_ID,
+          photo: result.secure_url,
+          caption: text,
+        })
+      : Promise.resolve(),
+  ]);
 
-    try {
-      await sendToLINE(result.secure_url, text);
-      console.log("[NOTIFY] LINE sent");
-    } catch (err) {
-      console.error("[NOTIFY] LINE failed:", err);
-    }
-
-    try {
-      await sendToTelegram(result.secure_url, text);
-      console.log("[NOTIFY] Telegram sent");
-    } catch (err) {
-      console.error("[NOTIFY] Telegram failed:", err);
-    }
-  }
-
-  return {
-    image_url: result.secure_url,
-    public_id: result.public_id,
-    bytes: result.bytes,
-  };
+  return { image_url: result.secure_url, bytes: result.bytes };
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-//  SEND TO LINE
-// ═══════════════════════════════════════════════════════════════════════
-async function sendToLINE(imageUrl: string, text: string) {
-  if (!LINE_TOKEN || !LINE_USER_ID) {
-    console.log("[LINE] Skipped (no token/user_id)");
-    return;
-  }
+async function handleAlert(type: string, detail: string) {
+  const base = ALERT_TEXT[type] || `⚠️ ${type}`;
+  const msg = type === "LOW_BATTERY" && detail ? `${base}: ${detail.replace(/^Battery:\s*/i, "")}` : base;
 
+  if (db) {
+    await db.collection("alerts").add({ type, message: msg, detail, timestamp: new Date() });
+  }
+  await touchStatus({});
+
+  await Promise.allSettled([
+    sendLINE([{ type: "text", text: msg }]),
+    TG_TOKEN && TG_CHAT_ID
+      ? axios.post(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, { chat_id: TG_CHAT_ID, text: msg })
+      : Promise.resolve(),
+  ]);
+}
+
+async function sendLINE(messages: any[]) {
+  if (!LINE_TOKEN || !LINE_USER_ID) return;
   await axios.post(
     "https://api.line.me/v2/bot/message/push",
-    {
-      to: LINE_USER_ID,
-      messages: [
-        { type: "text", text },
-        {
-          type: "image",
-          originalContentUrl: imageUrl,
-          previewImageUrl: imageUrl,
-        },
-      ],
-    },
-    {
-      headers: {
-        Authorization: `Bearer ${LINE_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-    }
+    { to: LINE_USER_ID, messages },
+    { headers: { Authorization: `Bearer ${LINE_TOKEN}` } }
   );
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-//  SEND TO TELEGRAM
-// ═══════════════════════════════════════════════════════════════════════
-async function sendToTelegram(imageUrl: string, text: string) {
-  if (!TG_TOKEN || !TG_CHAT_ID) {
-    console.log("[TELEGRAM] Skipped (no token/chat_id)");
-    return;
-  }
-
-  await axios.post(`https://api.telegram.org/bot${TG_TOKEN}/sendPhoto`, {
-    chat_id: TG_CHAT_ID,
-    photo: imageUrl,
-    caption: text,
-  });
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-//  HANDLE ALERT
-// ═══════════════════════════════════════════════════════════════════════
-async function handleAlert(type: string, message: string) {
-  const messages: Record<string, string> = {
-    DOOR_OPENED: "⚠ ตู้ถูกเปิด! ตรวจสอบทันที",
-    GPS_NO_FIX: "⚠ GPS ไม่สามารถ fix สัญญาณได้",
-    LOW_BATTERY: `⚠ แบตเตอรี่ต่ำ: ${message}`,
-  };
-
-  const msg = messages[type] || `⚠ Alert: ${type}`;
-  console.log(`[ALERT] ${type}: ${msg}`);
-
-  // ─── บันทึก alert ลง Firestore ─────────────────────────────────────
-  if (db) {
-    try {
-      await db.collection("alerts").add({
-        type: type,
-        message: msg,
-        timestamp: new Date(),
-      });
-      console.log("[ALERT] Saved to Firestore");
-    } catch (err) {
-      console.error("[ALERT] Firestore error:", err);
-    }
-  }
-
-  // ─── ส่งไป LINE ──────────────────────────────────────────────────────
-  if (LINE_TOKEN && LINE_USER_ID) {
-    try {
-      await axios.post(
-        "https://api.line.me/v2/bot/message/push",
-        {
-          to: LINE_USER_ID,
-          messages: [{ type: "text", text: msg }],
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${LINE_TOKEN}`,
-            "Content-Type": "application/json",
-          },
-        }
-      );
-    } catch (err) {
-      console.error("[LINE] Alert failed:", err);
-    }
-  }
-
-  // ─── ส่งไป Telegram ──────────────────────────────────────────────────
-  if (TG_TOKEN && TG_CHAT_ID) {
-    try {
-      await axios.post(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
-        chat_id: TG_CHAT_ID,
-        text: msg,
-      });
-    } catch (err) {
-      console.error("[TELEGRAM] Alert failed:", err);
-    }
-  }
 }
