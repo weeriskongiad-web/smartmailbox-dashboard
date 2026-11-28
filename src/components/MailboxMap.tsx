@@ -26,10 +26,11 @@ export default function MailboxMap({ points, height = 320, showTrail = true }: {
 
       if (!mapRef.current) {
         mapRef.current = L.map(elRef.current, { zoomControl: true, attributionControl: true, scrollWheelZoom: false });
-        L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+        // OSM tiles (ไม่ต้องใช้ API key) — ทำเป็นโทนมืดด้วย CSS filter (.map-dark)
+        L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
           maxZoom: 19,
-          subdomains: "abcd",
-          attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+          className: "map-dark",
+          attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
         }).addTo(mapRef.current);
         mapRef.current.setView([13.7563, 100.5018], 11);
       }

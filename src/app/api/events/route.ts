@@ -52,17 +52,24 @@ export async function GET() {
     const lastSeen = candidates.sort().at(-1) ?? null;
     const online = !!lastSeen && Date.now() - new Date(lastSeen).getTime() < ONLINE_WINDOW_MS;
 
-    const battery =
+    // แบต: ใช้ค่าล่าสุดที่ "อ่านได้จริง" พร้อมเวลาที่วัด (ไม่เอา 0 ซึ่งคือเซ็นเซอร์อ่านไม่ได้)
+    const batteryCandidates = [
       typeof s.battery_level === "number" && s.battery_level > 0
-        ? s.battery_level
-        : mailEvents.find((e) => e.battery)?.battery ?? gpsLogs.find((g) => g.battery)?.battery ?? null;
+        ? { v: s.battery_level, t: toIso(s.last_battery_update) || toIso(s.last_gps_time) }
+        : null,
+      ...mailEvents.filter((e) => e.battery).map((e) => ({ v: e.battery as number, t: e.timestamp })),
+      ...gpsLogs.filter((g) => g.battery).map((g) => ({ v: g.battery as number, t: g.timestamp })),
+    ].filter((c): c is { v: number; t: string | null } => !!c);
+    batteryCandidates.sort((a, b) => (b.t || "").localeCompare(a.t || ""));
+    const battery = batteryCandidates[0]?.v ?? null;
+    const batteryAt = batteryCandidates[0]?.t ?? null;
 
     return NextResponse.json({
       status: {
         online,
         last_seen: lastSeen,
         battery_level: battery,
-        battery_updated: toIso(s.last_battery_update),
+        battery_updated: batteryAt,
         battery_sensor_error: !!s.battery_sensor_error,
         last_gps_lat: s.last_gps_lat ?? null,
         last_gps_lon: s.last_gps_lon ?? null,

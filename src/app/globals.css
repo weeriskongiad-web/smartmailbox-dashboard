@@ -269,6 +269,8 @@ img { display: block; max-width: 100%; }
 /* ─── Map ─────────────────────────────────────────────────────────────── */
 .map { width: 100%; border-radius: 12px; overflow: hidden; border: 1px solid var(--border); background: #0d1424; position: relative; z-index: 0; }
 .leaflet-container { background: #0d1424 !important; font-family: inherit !important; }
+/* กลับสีแผนที่ OSM ให้เป็นโทนมืด (เฉพาะ tile ไม่กระทบหมุด/เส้น) */
+.map-dark { filter: invert(1) hue-rotate(185deg) brightness(0.85) contrast(0.9) saturate(0.6); }
 .leaflet-control-attribution { background: rgba(7, 11, 22, 0.75) !important; color: var(--muted) !important; font-size: 10px !important; }
 .leaflet-control-attribution a { color: var(--text-2) !important; }
 .leaflet-bar a { background: var(--surface) !important; color: var(--text) !important; border-color: var(--border) !important; }

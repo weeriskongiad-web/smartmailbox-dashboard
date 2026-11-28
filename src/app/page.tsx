@@ -146,8 +146,12 @@ export default function Home() {
               </span>
             )}
             {st && (
-              <span className={`pill ${tone === "good" ? "" : tone}`}>
+              <span
+                className={`pill ${!st.online || tone === "good" ? "" : tone}`}
+                title={st.battery_updated ? `วัดเมื่อ ${fmtDateTime(st.battery_updated)}` : ""}
+              >
                 <IconBattery width={16} height={16} /> {battery != null ? `${battery.toFixed(0)}%` : "—"}
+                {!st.online && battery != null && <span className="muted hide-sm">(ล่าสุด)</span>}
               </span>
             )}
             <button className={`btn ${refreshing ? "spin" : ""}`} onClick={load} disabled={refreshing} aria-label="รีเฟรช">
@@ -234,10 +238,21 @@ function OverviewView({ data, now, go }: { data: EventsData; now: number; go: (v
           <div className="stat-foot">จากเซ็นเซอร์ IR ช่องหยอด</div>
         </div>
         <div className="card stat">
-          <div className="stat-top"><span className="stat-label">แบตเตอรี่</span><span className={`stat-icon ${tone}`}><IconBattery /></span></div>
-          <div className="stat-value">{battery != null ? battery.toFixed(0) : "—"}<span className="stat-unit">%</span></div>
-          <div className={`meter ${tone}`}><span style={{ width: `${battery ?? 0}%` }} /></div>
-          <div className="stat-foot">{battery == null ? "ไม่มีข้อมูล" : tone === "good" ? "ปกติ" : tone === "warn" ? "⚠ แบตต่ำ" : "⛔ แบตใกล้หมด"} · LiFePO4 12V</div>
+          <div className="stat-top">
+            <span className="stat-label">แบตเตอรี่{!st.online && battery != null ? " (ค่าล่าสุด)" : ""}</span>
+            <span className={`stat-icon ${st.online ? tone : ""}`}><IconBattery /></span>
+          </div>
+          <div className="stat-value" style={!st.online ? { color: "var(--muted)" } : undefined}>
+            {battery != null ? battery.toFixed(0) : "—"}<span className="stat-unit">%</span>
+          </div>
+          <div className={`meter ${tone}`} style={!st.online ? { opacity: 0.4 } : undefined}><span style={{ width: `${battery ?? 0}%` }} /></div>
+          <div className="stat-foot">
+            {battery == null
+              ? "ไม่มีข้อมูล"
+              : !st.online
+                ? `วัดเมื่อ ${fmtAgo(st.battery_updated, now)} · ค่าปัจจุบันไม่ทราบ`
+                : `${tone === "good" ? "ปกติ" : tone === "warn" ? "⚠ แบตต่ำ" : "⛔ แบตใกล้หมด"} · LiFePO4 12V`}
+          </div>
         </div>
         <div className="card stat">
           <div className="stat-top"><span className="stat-label">การเชื่อมต่อ</span><span className={`stat-icon ${st.online ? "good" : "bad"}`}><IconSignal /></span></div>
